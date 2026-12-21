@@ -22,14 +22,17 @@
 #include <cstdlib>
 #include <iostream>
 #include <string>
+#include <vector>
 
 #include "arrow/api.h"
 #include "arrow/filesystem/api.h"
 
 #include <catch2/catch_test_macros.hpp>
 
+#include "./util.h"
 #include "graphar/filesystem.h"
 #include "graphar/fwd.h"
+#include "graphar/graph_info.h"
 #include "graphar/types.h"
 #include "graphar/writer_util.h"
 
@@ -42,8 +45,8 @@ TEST_CASE("VortexFileFormat") {
   auto float_builder = std::make_shared<arrow::DoubleBuilder>();
 
   REQUIRE(int_builder->AppendValues({1, 2, 3, 4, 5}).ok());
-  REQUIRE(str_builder->AppendValues({"Alice", "Bob", "Carol", "Dave", "Eve"})
-              .ok());
+  REQUIRE(
+      str_builder->AppendValues({"Alice", "Bob", "Carol", "Dave", "Eve"}).ok());
   REQUIRE(float_builder->AppendValues({1.1, 2.2, 3.3, 4.4, 5.5}).ok());
 
   std::shared_ptr<arrow::Array> int_array, str_array, float_array;
@@ -75,7 +78,8 @@ TEST_CASE("VortexFileFormat") {
 
     // Read it back
     std::vector<int> all_columns;
-    auto result = fs->ReadFileToTable(vortex_path, FileType::VORTEX, all_columns);
+    auto result =
+        fs->ReadFileToTable(vortex_path, FileType::VORTEX, all_columns);
     REQUIRE(!result.has_error());
     auto read_table = result.value();
 
@@ -88,10 +92,10 @@ TEST_CASE("VortexFileFormat") {
 
     // Verify column data types (vortex may convert utf8 -> utf8_view)
     REQUIRE(read_table->schema()->field(0)->type()->id() == arrow::Type::INT64);
-    REQUIRE((read_table->schema()->field(1)->type()->id() ==
-                 arrow::Type::STRING ||
-             read_table->schema()->field(1)->type()->id() ==
-                 arrow::Type::STRING_VIEW));
+    REQUIRE(
+        (read_table->schema()->field(1)->type()->id() == arrow::Type::STRING ||
+         read_table->schema()->field(1)->type()->id() ==
+             arrow::Type::STRING_VIEW));
     REQUIRE(read_table->schema()->field(2)->type()->id() ==
             arrow::Type::DOUBLE);
 
@@ -132,6 +136,137 @@ TEST_CASE("VortexFileFormat") {
 
   // Cleanup
   REQUIRE(arrow_fs->DeleteDir("/tmp/graphar_test_vortex").ok());
+}
+
+TEST_CASE_METHOD(GlobalFixture, "VortexLdbcSample") {
+  const std::string vortex_root = test_data_dir + "/ldbc_sample/vortex";
+  const std::string parquet_root = test_data_dir + "/ldbc_sample/parquet";
+
+  SECTION("GraphInfo") {
+    auto maybe_graph_info =
+        GraphInfo::Load(vortex_root + "/ldbc_sample.graph.yml");
+    REQUIRE(maybe_graph_info.status().ok());
+    auto graph_info = maybe_graph_info.value();
+    REQUIRE(graph_info->GetName() == "ldbc_sample");
+
+    auto vertex_info = graph_info->GetVertexInfo("person");
+    REQUIRE(vertex_info != nullptr);
+    REQUIRE(vertex_info->GetChunkSize() == 100);
+    REQUIRE(vertex_info->GetPropertyGroups().size() == 2);
+    for (const auto& group : vertex_info->GetPropertyGroups()) {
+      REQUIRE(group->GetFileType() == FileType::VORTEX);
+    }
+
+    auto edge_info = graph_info->GetEdgeInfo("person", "knows", "person");
+    REQUIRE(edge_info != nullptr);
+    REQUIRE(edge_info->GetChunkSize() == 1024);
+    for (auto adj_list_type :
+         {AdjListType::unordered_by_source, AdjListType::ordered_by_source,
+          AdjListType::ordered_by_dest}) {
+      auto adj_list = edge_info->GetAdjacentList(adj_list_type);
+      REQUIRE(adj_list != nullptr);
+      REQUIRE(adj_list->GetFileType() == FileType::VORTEX);
+    }
+    for (const auto& group : edge_info->GetPropertyGroups()) {
+      REQUIRE(group->GetFileType() == FileType::VORTEX);
+    }
+  }
+
+  SECTION("ReadChunks") {
+    auto arrow_fs = std::make_shared<arrow::fs::LocalFileSystem>();
+    auto fs = std::make_shared<FileSystem>(arrow_fs);
+    auto read_table = [&](const std::string& root, FileType file_type,
+                          const std::string& rel_path) {
+      auto result = fs->ReadFileToTable(root + "/" + rel_path, file_type);
+      INFO(root + "/" + rel_path
+           << ": " << (result.has_error() ? result.status().message() : ""));
+      REQUIRE(!result.has_error());
+      return result.value();
+    };
+
+    SECTION("VertexPropertyGroups") {
+      // id property group (int64)
+      auto table =
+          read_table(vortex_root, FileType::VORTEX, "vertex/person/id/chunk0");
+      REQUIRE(table->num_rows() == 100);
+      REQUIRE(table->num_columns() == 2);
+      REQUIRE(table->schema()->field(0)->name() == "_graphArVertexIndex");
+      REQUIRE(table->schema()->field(1)->name() == "id");
+
+      // string property group: vortex reads utf8 columns back as utf8_view,
+      // so only verify shape and column names
+      table = read_table(vortex_root, FileType::VORTEX,
+                         "vertex/person/firstName_lastName_gender/chunk0");
+      REQUIRE(table->num_rows() == 100);
+      REQUIRE(table->num_columns() == 4);
+      REQUIRE(table->schema()->field(1)->name() == "firstName");
+      REQUIRE(table->schema()->field(2)->name() == "lastName");
+      REQUIRE(table->schema()->field(3)->name() == "gender");
+      auto string_type_id = table->schema()->field(1)->type()->id();
+      REQUIRE((string_type_id == arrow::Type::STRING ||
+               string_type_id == arrow::Type::STRING_VIEW));
+
+      // list<float> property group
+      table = read_table(vortex_root, FileType::VORTEX,
+                         "vertex/person/feature/chunk0");
+      REQUIRE(table->num_rows() == 100);
+      REQUIRE(table->num_columns() == 2);
+      REQUIRE(table->schema()->field(1)->type()->id() == arrow::Type::LIST);
+    }
+
+    SECTION("EdgeChunks") {
+      auto table = read_table(
+          vortex_root, FileType::VORTEX,
+          "edge/person_knows_person/ordered_by_source/creationDate/part0/"
+          "chunk0");
+      REQUIRE(table->num_rows() == 667);
+      REQUIRE(table->num_columns() == 1);
+      REQUIRE(table->schema()->field(0)->name() == "creationDate");
+
+      table = read_table(
+          vortex_root, FileType::VORTEX,
+          "edge/person_knows_person/ordered_by_source/creationDate-date/"
+          "part0/chunk0");
+      REQUIRE(table->num_rows() == 667);
+      REQUIRE(table->schema()->field(0)->type()->id() == arrow::Type::DATE32);
+
+      table = read_table(
+          vortex_root, FileType::VORTEX,
+          "edge/person_knows_person/ordered_by_source/creationDate-timestamp/"
+          "part0/chunk0");
+      REQUIRE(table->num_rows() == 667);
+      REQUIRE(table->schema()->field(0)->type()->id() ==
+              arrow::Type::TIMESTAMP);
+    }
+
+    SECTION("MatchesParquetData") {
+      const std::vector<std::string> rel_paths = {
+          "vertex/person/id/chunk0",
+          "vertex/person/feature/chunk3",
+          "edge/person_knows_person/ordered_by_source/adj_list/part0/chunk0",
+          "edge/person_knows_person/ordered_by_dest/adj_list/part0/chunk0",
+          "edge/person_knows_person/ordered_by_source/adj_list/part2/chunk1",
+          "edge/person_knows_person/unordered_by_source/adj_list/part0/chunk0",
+          "edge/person_knows_person/ordered_by_source/creationDate-date/part0/"
+          "chunk0",
+          "edge/person_knows_person/ordered_by_source/creationDate-timestamp/"
+          "part0/chunk0",
+      };
+      for (const auto& rel_path : rel_paths) {
+        auto vortex_table = read_table(vortex_root, FileType::VORTEX, rel_path);
+        auto parquet_table =
+            read_table(parquet_root, FileType::PARQUET, rel_path);
+        REQUIRE(vortex_table->num_rows() == parquet_table->num_rows());
+        REQUIRE(vortex_table->num_columns() == parquet_table->num_columns());
+        REQUIRE(vortex_table->schema()->field_names() ==
+                parquet_table->schema()->field_names());
+        for (int i = 0; i < parquet_table->num_columns(); ++i) {
+          REQUIRE(vortex_table->column(i)->ToString() ==
+                  parquet_table->column(i)->ToString());
+        }
+      }
+    }
+  }
 }
 
 }  // namespace graphar
