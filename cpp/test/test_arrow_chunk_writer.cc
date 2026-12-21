@@ -146,7 +146,13 @@ TEST_CASE_METHOD(GlobalFixture, "TestVertexPropertyWriter") {
 
     // Read entire file as a single Arrow table
     std::shared_ptr<arrow::Table> table2;
+#if defined(ARROW_VERSION) && ARROW_VERSION >= 24000000
+    auto read_result = arrow_reader->ReadTable();
+    REQUIRE(read_result.ok());
+    table2 = *read_result;
+#else
     st = arrow_reader->ReadTable(&table2);
+#endif
 
     REQUIRE(table1->GetColumnByName("firstName")->ToString() ==
             table2->GetColumnByName("firstName")->ToString());
@@ -218,8 +224,14 @@ TEST_CASE_METHOD(GlobalFixture, "TestVertexPropertyWriter") {
         parquet_file, arrow::default_memory_pool(), &parquet_reader);
     REQUIRE(st.ok());
     std::shared_ptr<arrow::Table> parquet_table;
+#if defined(ARROW_VERSION) && ARROW_VERSION >= 24000000
+    auto read_result = parquet_reader->ReadTable();
+    REQUIRE(read_result.ok());
+    parquet_table = *read_result;
+#else
     st = parquet_reader->ReadTable(&parquet_table);
     REQUIRE(st.ok());
+#endif
     auto parquet_metadata = parquet_reader->parquet_reader()->metadata();
     auto row_group_meta = parquet_metadata->RowGroup(0);
     auto col_meta = row_group_meta->ColumnChunk(0);
@@ -281,8 +293,14 @@ TEST_CASE_METHOD(GlobalFixture, "TestEdgeChunkWriter") {
   st = graphar::util::OpenParquetArrowReader(path, pool, &arrow_reader);
   // Read entire file as a single Arrow table
   std::shared_ptr<arrow::Table> maybe_table;
+#if defined(ARROW_VERSION) && ARROW_VERSION >= 24000000
+  auto read_result = arrow_reader->ReadTable();
+  REQUIRE(read_result.ok());
+  maybe_table = *read_result;
+#else
   st = arrow_reader->ReadTable(&maybe_table);
   REQUIRE(st.ok());
+#endif
 
   std::shared_ptr<arrow::Table> table =
       maybe_table
@@ -430,8 +448,14 @@ TEST_CASE_METHOD(GlobalFixture, "TestEdgeChunkWriter") {
         parquet_file, arrow::default_memory_pool(), &parquet_reader);
     REQUIRE(st.ok());
     std::shared_ptr<arrow::Table> parquet_table;
+#if defined(ARROW_VERSION) && ARROW_VERSION >= 24000000
+    auto read_result = parquet_reader->ReadTable();
+    REQUIRE(read_result.ok());
+    parquet_table = *read_result;
+#else
     st = parquet_reader->ReadTable(&parquet_table);
     REQUIRE(st.ok());
+#endif
     auto parquet_metadata = parquet_reader->parquet_reader()->metadata();
     auto row_group_meta = parquet_metadata->RowGroup(0);
     auto col_meta = row_group_meta->ColumnChunk(0);

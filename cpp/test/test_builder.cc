@@ -138,7 +138,13 @@ TEST_CASE_METHOD(GlobalFixture, "Test_vertices_builder") {
               parquet_file, arrow::default_memory_pool(), &parquet_reader)
               .ok());
   std::shared_ptr<arrow::Table> parquet_table;
+#if defined(ARROW_VERSION) && ARROW_VERSION >= 24000000
+  auto read_result = parquet_reader->ReadTable();
+  REQUIRE(read_result.ok());
+  parquet_table = *read_result;
+#else
   REQUIRE(parquet_reader->ReadTable(&parquet_table).ok());
+#endif
   auto parquet_metadata = parquet_reader->parquet_reader()->metadata();
   auto row_group_meta = parquet_metadata->RowGroup(0);
   auto col_meta = row_group_meta->ColumnChunk(0);
@@ -243,7 +249,13 @@ TEST_CASE_METHOD(GlobalFixture, "test_edges_builder") {
               parquet_file, arrow::default_memory_pool(), &parquet_reader)
               .ok());
   std::shared_ptr<arrow::Table> parquet_table;
+#if defined(ARROW_VERSION) && ARROW_VERSION >= 24000000
+  auto read_result = parquet_reader->ReadTable();
+  REQUIRE(read_result.ok());
+  parquet_table = *read_result;
+#else
   REQUIRE(parquet_reader->ReadTable(&parquet_table).ok());
+#endif
   auto parquet_metadata = parquet_reader->parquet_reader()->metadata();
   auto row_group_meta = parquet_metadata->RowGroup(0);
   auto col_meta = row_group_meta->ColumnChunk(0);

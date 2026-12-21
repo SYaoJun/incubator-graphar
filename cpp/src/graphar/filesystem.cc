@@ -129,8 +129,7 @@ Result<std::shared_ptr<arrow::Table>> FileSystem::ReadFileToTable(
     auto c_stream = std::move(scan_builder).IntoStream();
     GAR_RETURN_ON_ARROW_ERROR_AND_ASSIGN(
         auto batch_reader, arrow::ImportRecordBatchReader(&c_stream));
-    GAR_RETURN_ON_ARROW_ERROR_AND_ASSIGN(auto table,
-                                         batch_reader->ToTable());
+    GAR_RETURN_ON_ARROW_ERROR_AND_ASSIGN(auto table, batch_reader->ToTable());
     if (!column_indices.empty()) {
       // Select specified columns
       std::vector<std::shared_ptr<arrow::Field>> fields;
@@ -154,6 +153,16 @@ Result<std::shared_ptr<arrow::Table>> FileSystem::ReadFileToTable(
   builder.memory_pool(arrow::default_memory_pool());
   GAR_RETURN_ON_ARROW_ERROR_AND_ASSIGN(auto reader, builder.Build());
   std::shared_ptr<arrow::Table> table;
+#if defined(ARROW_VERSION) && ARROW_VERSION >= 24000000
+  // ReadTable returning Status through an output parameter is deprecated
+  // since Arrow 24.0.0; use the arrow::Result overloads instead.
+  if (column_indices.empty()) {
+    GAR_RETURN_ON_ARROW_ERROR_AND_ASSIGN(table, reader->ReadTable());
+  } else {
+    GAR_RETURN_ON_ARROW_ERROR_AND_ASSIGN(table,
+                                         reader->ReadTable(column_indices));
+  }
+#else
   arrow::Status read_status;
   if (column_indices.empty()) {
     read_status = reader->ReadTable(&table);
@@ -164,6 +173,7 @@ Result<std::shared_ptr<arrow::Table>> FileSystem::ReadFileToTable(
     return Status::Invalid("Failed to read table from file: ", path, " - ",
                            read_status.ToString());
   }
+#endif
   return table;
 }
 
@@ -179,8 +189,7 @@ Result<std::shared_ptr<arrow::Table>> FileSystem::ReadFileToTable(
     auto c_stream = std::move(scan_builder).IntoStream();
     GAR_RETURN_ON_ARROW_ERROR_AND_ASSIGN(
         auto batch_reader, arrow::ImportRecordBatchReader(&c_stream));
-    GAR_RETURN_ON_ARROW_ERROR_AND_ASSIGN(auto table,
-                                         batch_reader->ToTable());
+    GAR_RETURN_ON_ARROW_ERROR_AND_ASSIGN(auto table, batch_reader->ToTable());
     return table;
   }
 #endif
@@ -344,8 +353,8 @@ Status FileSystem::WriteTableToFile(
   }
 #endif
   default:
-    return Status::Invalid(
-        "Unsupported file type: ", FileTypeToString(file_type), " for writing.");
+    return Status::Invalid("Unsupported file type: ",
+                           FileTypeToString(file_type), " for writing.");
   }
   return Status::OK();
 }
