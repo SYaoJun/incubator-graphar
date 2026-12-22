@@ -30,9 +30,11 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "./util.h"
+#include "graphar/expression.h"
 #include "graphar/filesystem.h"
 #include "graphar/fwd.h"
 #include "graphar/graph_info.h"
+#include "graphar/reader_util.h"
 #include "graphar/types.h"
 #include "graphar/writer_util.h"
 
@@ -132,6 +134,109 @@ TEST_CASE("VortexFileFormat") {
     // Verify FileType string conversion works for vortex
     REQUIRE(std::string(FileTypeToString(FileType::VORTEX)) == "vortex");
     REQUIRE(StringToFileType("vortex") == FileType::VORTEX);
+  }
+
+  SECTION("FilterAndProjectionPushdown") {
+    auto write_options = std::make_shared<WriterOptions>();
+    auto status = fs->WriteTableToFile(table, FileType::VORTEX, vortex_path,
+                                       write_options);
+    REQUIRE(status.ok());
+
+    auto column_values = [](const std::shared_ptr<arrow::Table>& t, int col) {
+      std::vector<std::string> values;
+      for (int64_t i = 0; i < t->num_rows(); ++i) {
+        auto scalar = t->column(col)->GetScalar(i);
+        REQUIRE(scalar.ok());
+        values.push_back(scalar.ValueOrDie()->ToString());
+      }
+      return values;
+    };
+
+    // Projection only: select columns by name, preserving the requested order.
+    {
+      util::FilterOptions options;
+      std::vector<std::string> columns = {"name", "id"};
+      options.columns = std::ref(columns);
+      auto result = fs->ReadFileToTable(vortex_path, FileType::VORTEX, options);
+      REQUIRE(!result.has_error());
+      auto read_table = result.value();
+      REQUIRE(read_table->num_rows() == 5);
+      REQUIRE(read_table->num_columns() == 2);
+      REQUIRE(read_table->schema()->field(0)->name() == "name");
+      REQUIRE(read_table->schema()->field(1)->name() == "id");
+      REQUIRE(column_values(read_table, 0) ==
+              std::vector<std::string>{"Alice", "Bob", "Carol", "Dave", "Eve"});
+      REQUIRE(column_values(read_table, 1) ==
+              std::vector<std::string>{"1", "2", "3", "4", "5"});
+    }
+
+    // Filter only: int32 literal compared against an int64 column (the
+    // literal must be cast to the column dtype).
+    {
+      util::FilterOptions options;
+      options.filter = _GreaterThan(_Property("id"), _Literal(2));
+      auto result = fs->ReadFileToTable(vortex_path, FileType::VORTEX, options);
+      REQUIRE(!result.has_error());
+      auto read_table = result.value();
+      REQUIRE(read_table->num_rows() == 3);
+      REQUIRE(read_table->num_columns() == 3);
+      REQUIRE(column_values(read_table, 0) ==
+              std::vector<std::string>{"3", "4", "5"});
+    }
+
+    // Filter + projection where the filter column is not projected, using
+    // AND / >= / != with int64 and string literals.
+    {
+      util::FilterOptions options;
+      options.filter =
+          _And(_GreaterEqual(_Property("id"), _Literal(int64_t{2})),
+               _NotEqual(_Property("name"), _Literal("Dave")));
+      std::vector<std::string> columns = {"score"};
+      options.columns = std::ref(columns);
+      auto result = fs->ReadFileToTable(vortex_path, FileType::VORTEX, options);
+      REQUIRE(!result.has_error());
+      auto read_table = result.value();
+      REQUIRE(read_table->num_rows() == 3);
+      REQUIRE(read_table->num_columns() == 1);
+      REQUIRE(read_table->schema()->field(0)->name() == "score");
+      REQUIRE(column_values(read_table, 0) ==
+              std::vector<std::string>{"2.2", "3.3", "5.5"});
+    }
+
+    // OR / NOT operators with a string equality predicate.
+    {
+      util::FilterOptions options;
+      options.filter =
+          _Or(_Equal(_Property("name"), _Literal("Alice")),
+              _Not(_LessThan(_Property("id"), _Literal(int64_t{5}))));
+      auto result = fs->ReadFileToTable(vortex_path, FileType::VORTEX, options);
+      REQUIRE(!result.has_error());
+      auto read_table = result.value();
+      REQUIRE(read_table->num_rows() == 2);
+      REQUIRE(column_values(read_table, 0) ==
+              std::vector<std::string>{"1", "5"});
+    }
+
+    // Filter with no matching rows returns an empty table with full schema.
+    {
+      util::FilterOptions options;
+      options.filter = _GreaterThan(_Property("id"), _Literal(int64_t{100}));
+      auto result = fs->ReadFileToTable(vortex_path, FileType::VORTEX, options);
+      REQUIRE(!result.has_error());
+      auto read_table = result.value();
+      REQUIRE(read_table->num_rows() == 0);
+      REQUIRE(read_table->num_columns() == 3);
+      REQUIRE(read_table->schema()->field_names() ==
+              std::vector<std::string>{"id", "name", "score"});
+    }
+
+    // Unknown filter column returns an error status instead of throwing.
+    {
+      util::FilterOptions options;
+      options.filter = _Equal(_Property("missing"), _Literal(1));
+      auto result = fs->ReadFileToTable(vortex_path, FileType::VORTEX, options);
+      REQUIRE(result.has_error());
+    }
   }
 
   // Cleanup

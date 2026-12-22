@@ -17,15 +17,22 @@
  * under the License.
  */
 
+#include <algorithm>
 #include <iostream>
 #include <memory>
+#include <string_view>
+#include <utility>
+#include <vector>
 #include "graphar/writer_util.h"
 #ifdef ARROW_ORC
 #include "arrow/adapters/orc/adapter.h"
 #endif
 #ifdef GRAPHAR_VORTEX
 #include "arrow/c/bridge.h"
+#include "vortex/dtype.hpp"
+#include "vortex/expr.hpp"
 #include "vortex/file.hpp"
+#include "vortex/scalar.hpp"
 #include "vortex/scan.hpp"
 #include "vortex/write_options.hpp"
 #endif
@@ -95,6 +102,197 @@ static Status CastToLargeOffsetArray(
   return Status::OK();
 }
 }  // namespace graphar::detail
+
+#ifdef GRAPHAR_VORTEX
+namespace graphar::detail {
+namespace {
+
+// Fetch the Arrow schema of a Vortex file without reading any data. The schema
+// is needed to cast filter literals to the column dtypes Vortex expects.
+Result<std::shared_ptr<arrow::Schema>> GetVortexFileSchema(
+    const vortex::VortexFile& vortex_file) {
+  auto c_stream = vortex_file.CreateScanBuilder().IntoStream();
+  GAR_RETURN_ON_ARROW_ERROR_AND_ASSIGN(
+      auto batch_reader, arrow::ImportRecordBatchReader(&c_stream));
+  return batch_reader->schema();
+}
+
+Result<vortex::scalar::Scalar> ToVortexScalar(const arrow::Scalar& scalar) {
+  if (!scalar.is_valid) {
+    return Status::Invalid("Vortex filter does not support null literals");
+  }
+  switch (scalar.type->id()) {
+  case arrow::Type::BOOL:
+    return vortex::scalar::bool_(
+        static_cast<const arrow::BooleanScalar&>(scalar).value);
+  case arrow::Type::INT8:
+    return vortex::scalar::int8(
+        static_cast<const arrow::Int8Scalar&>(scalar).value);
+  case arrow::Type::INT16:
+    return vortex::scalar::int16(
+        static_cast<const arrow::Int16Scalar&>(scalar).value);
+  case arrow::Type::INT32:
+    return vortex::scalar::int32(
+        static_cast<const arrow::Int32Scalar&>(scalar).value);
+  case arrow::Type::INT64:
+    return vortex::scalar::int64(
+        static_cast<const arrow::Int64Scalar&>(scalar).value);
+  case arrow::Type::UINT8:
+    return vortex::scalar::uint8(
+        static_cast<const arrow::UInt8Scalar&>(scalar).value);
+  case arrow::Type::UINT16:
+    return vortex::scalar::uint16(
+        static_cast<const arrow::UInt16Scalar&>(scalar).value);
+  case arrow::Type::UINT32:
+    return vortex::scalar::uint32(
+        static_cast<const arrow::UInt32Scalar&>(scalar).value);
+  case arrow::Type::UINT64:
+    return vortex::scalar::uint64(
+        static_cast<const arrow::UInt64Scalar&>(scalar).value);
+  case arrow::Type::FLOAT:
+    return vortex::scalar::float32(
+        static_cast<const arrow::FloatScalar&>(scalar).value);
+  case arrow::Type::DOUBLE:
+    return vortex::scalar::float64(
+        static_cast<const arrow::DoubleScalar&>(scalar).value);
+  case arrow::Type::STRING:
+  case arrow::Type::LARGE_STRING:
+  case arrow::Type::STRING_VIEW:
+    return vortex::scalar::string(
+        static_cast<const arrow::BaseBinaryScalar&>(scalar).view());
+  case arrow::Type::BINARY:
+  case arrow::Type::LARGE_BINARY:
+  case arrow::Type::BINARY_VIEW: {
+    auto view = static_cast<const arrow::BaseBinaryScalar&>(scalar).view();
+    return vortex::scalar::binary(reinterpret_cast<const uint8_t*>(view.data()),
+                                  view.size());
+  }
+  default:
+    return Status::Invalid("Vortex filter does not support literal type ",
+                           scalar.type->ToString());
+  }
+}
+
+Result<vortex::dtype::DType> ToVortexDType(const arrow::Field& field) {
+  ArrowSchema c_schema = {};
+  RETURN_NOT_ARROW_OK(arrow::ExportField(field, &c_schema));
+  try {
+    return vortex::dtype::from_arrow(c_schema);
+  } catch (const std::exception& e) {
+    return Status::Invalid("Vortex filter does not support column ",
+                           field.name(), " of type ", field.type()->ToString(),
+                           ": ", e.what());
+  }
+}
+
+Result<vortex::expr::Expr> ToVortexLiteral(const arrow::Scalar& scalar,
+                                           const arrow::Field* target) {
+  GAR_ASSIGN_OR_RAISE(auto value, ToVortexScalar(scalar));
+  if (target != nullptr) {
+    GAR_ASSIGN_OR_RAISE(auto dtype, ToVortexDType(*target));
+    try {
+      value = vortex::scalar::cast(std::move(value), std::move(dtype));
+    } catch (const std::exception& e) {
+      return Status::Invalid("Vortex filter cannot cast literal to column ",
+                             target->name(), ": ", e.what());
+    }
+  }
+  return vortex::expr::literal(std::move(value));
+}
+
+Result<const arrow::Field*> ResolveVortexFilterField(
+    const arrow::Schema& schema, const arrow::compute::Expression& expr) {
+  const arrow::FieldRef* ref = expr.field_ref();
+  if (ref == nullptr || !ref->IsName()) {
+    return Status::Invalid(
+        "Vortex filter only supports column references by name");
+  }
+  int index = schema.GetFieldIndex(*ref->name());
+  if (index < 0) {
+    return Status::Invalid("Vortex filter column ", *ref->name(),
+                           " not found in file");
+  }
+  return schema.field(index).get();
+}
+
+Result<vortex::expr::Expr> ToVortexExpr(
+    const arrow::compute::Expression& expr, const arrow::Schema& schema,
+    const arrow::Field* literal_target = nullptr) {
+  if (expr.field_ref() != nullptr) {
+    GAR_ASSIGN_OR_RAISE(auto field, ResolveVortexFilterField(schema, expr));
+    return vortex::expr::column(field->name());
+  }
+  if (const arrow::Datum* literal = expr.literal()) {
+    if (!literal->is_scalar()) {
+      return Status::Invalid("Vortex filter: unsupported literal");
+    }
+    return ToVortexLiteral(*literal->scalar(), literal_target);
+  }
+  const arrow::compute::Expression::Call* call = expr.call();
+  if (call == nullptr) {
+    return Status::Invalid("Vortex filter: unsupported expression ",
+                           expr.ToString());
+  }
+  const std::string& fn = call->function_name;
+  const std::vector<arrow::compute::Expression>& args = call->arguments;
+  if (fn == "invert" || fn == "not") {
+    if (args.size() != 1) {
+      return Status::Invalid("Vortex filter: unexpected arguments for ", fn);
+    }
+    GAR_ASSIGN_OR_RAISE(auto child, ToVortexExpr(args[0], schema));
+    return vortex::expr::not_(std::move(child));
+  }
+  if (args.size() != 2) {
+    return Status::Invalid("Vortex filter: unsupported function ", fn);
+  }
+  const arrow::Field* lhs_target = nullptr;
+  const arrow::Field* rhs_target = nullptr;
+  const bool is_comparison = fn == "equal" || fn == "not_equal" ||
+                             fn == "greater" || fn == "greater_equal" ||
+                             fn == "less" || fn == "less_equal";
+  if (is_comparison) {
+    // Vortex does not implicitly cast comparison operands, so cast a literal
+    // operand to the dtype of the column it is compared against.
+    if (args[0].field_ref() != nullptr && args[1].literal() != nullptr) {
+      GAR_ASSIGN_OR_RAISE(rhs_target,
+                          ResolveVortexFilterField(schema, args[0]));
+    } else if (args[1].field_ref() != nullptr && args[0].literal() != nullptr) {
+      GAR_ASSIGN_OR_RAISE(lhs_target,
+                          ResolveVortexFilterField(schema, args[1]));
+    }
+  }
+  GAR_ASSIGN_OR_RAISE(auto lhs, ToVortexExpr(args[0], schema, lhs_target));
+  GAR_ASSIGN_OR_RAISE(auto rhs, ToVortexExpr(args[1], schema, rhs_target));
+  if (fn == "equal") {
+    return vortex::expr::eq(std::move(lhs), std::move(rhs));
+  }
+  if (fn == "not_equal") {
+    return vortex::expr::not_eq_(std::move(lhs), std::move(rhs));
+  }
+  if (fn == "greater") {
+    return vortex::expr::gt(std::move(lhs), std::move(rhs));
+  }
+  if (fn == "greater_equal") {
+    return vortex::expr::gt_eq(std::move(lhs), std::move(rhs));
+  }
+  if (fn == "less") {
+    return vortex::expr::lt(std::move(lhs), std::move(rhs));
+  }
+  if (fn == "less_equal") {
+    return vortex::expr::lt_eq(std::move(lhs), std::move(rhs));
+  }
+  if (fn == "and_kleene" || fn == "and") {
+    return vortex::expr::and_(std::move(lhs), std::move(rhs));
+  }
+  if (fn == "or_kleene" || fn == "or") {
+    return vortex::expr::or_(std::move(lhs), std::move(rhs));
+  }
+  return Status::Invalid("Vortex filter: unsupported function ", fn);
+}
+
+}  // namespace
+}  // namespace graphar::detail
+#endif
 
 namespace graphar {
 namespace ds = arrow::dataset;
@@ -182,15 +380,43 @@ Result<std::shared_ptr<arrow::Table>> FileSystem::ReadFileToTable(
     const util::FilterOptions& options) const noexcept {
 #ifdef GRAPHAR_VORTEX
   if (file_type == FileType::VORTEX) {
-    // Read via vortex-cxx with pushdown support
-    auto vortex_file = vortex::VortexFile::Open(path);
-    auto scan_builder = vortex_file.CreateScanBuilder();
-    // TODO: map GraphAr FilterOptions to vortex filter/projection expressions
-    auto c_stream = std::move(scan_builder).IntoStream();
-    GAR_RETURN_ON_ARROW_ERROR_AND_ASSIGN(
-        auto batch_reader, arrow::ImportRecordBatchReader(&c_stream));
-    GAR_RETURN_ON_ARROW_ERROR_AND_ASSIGN(auto table, batch_reader->ToTable());
-    return table;
+    // Read via vortex-cxx with filter and projection pushdown
+    try {
+      auto vortex_file = vortex::VortexFile::Open(path);
+      auto scan_builder = vortex_file.CreateScanBuilder();
+      if (options.filter) {
+        GAR_ASSIGN_OR_RAISE(auto file_schema,
+                            detail::GetVortexFileSchema(vortex_file));
+        GAR_ASSIGN_OR_RAISE(auto arrow_expr, options.filter->Evaluate());
+        GAR_ASSIGN_OR_RAISE(auto vortex_expr,
+                            detail::ToVortexExpr(arrow_expr, *file_schema));
+        scan_builder.WithFilter(std::move(vortex_expr));
+      }
+      if (options.columns) {
+        const auto& columns = options.columns->get();
+        std::vector<std::string_view> fields;
+        fields.reserve(columns.size());
+        for (const auto& column : columns) {
+          if (std::find(fields.begin(), fields.end(),
+                        std::string_view(column)) != fields.end()) {
+            return Status::Invalid("Duplicate column ", column);
+          }
+          fields.emplace_back(column);
+        }
+        scan_builder.WithProjection(
+            vortex::expr::select(fields, vortex::expr::root()));
+      }
+      auto c_stream = std::move(scan_builder).IntoStream();
+      GAR_RETURN_ON_ARROW_ERROR_AND_ASSIGN(
+          auto batch_reader, arrow::ImportRecordBatchReader(&c_stream));
+      GAR_RETURN_ON_ARROW_ERROR_AND_ASSIGN(auto table, batch_reader->ToTable());
+      return table;
+    } catch (const std::exception& e) {
+      return Status::Invalid("Failed to read Vortex file ", path, ": ",
+                             e.what());
+    } catch (...) {
+      return Status::Invalid("Failed to read Vortex file ", path);
+    }
   }
 #endif
   std::shared_ptr<ds::FileFormat> format = GetFileFormat(file_type);
