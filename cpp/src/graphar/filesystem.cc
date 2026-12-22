@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <iostream>
 #include <memory>
+#include <sstream>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -288,6 +289,46 @@ Result<vortex::expr::Expr> ToVortexExpr(
     return vortex::expr::or_(std::move(lhs), std::move(rhs));
   }
   return Status::Invalid("Vortex filter: unsupported function ", fn);
+}
+
+vortex::CompressorKind ToVortexCompressor(
+    WriterOptions::VortexCompressor compressor) {
+  switch (compressor) {
+  case WriterOptions::VortexCompressor::default_compressor:
+    return vortex::CompressorKind::Default;
+  case WriterOptions::VortexCompressor::btrblocks:
+    return vortex::CompressorKind::BtrBlocks;
+  case WriterOptions::VortexCompressor::compact:
+    return vortex::CompressorKind::Compact;
+  case WriterOptions::VortexCompressor::uncompressed:
+    return vortex::CompressorKind::Uncompressed;
+  }
+  return vortex::CompressorKind::Default;
+}
+
+void ApplyVortexWriteOptions(const WriterOptions& options,
+                             vortex::VortexWriteOptions* write_options) {
+  auto vortex_option = options.getVortexOption();
+  write_options->SetCompressor(ToVortexCompressor(vortex_option->compressor));
+  write_options->SetExcludeIntDictEncoding(
+      vortex_option->exclude_int_dict_encoding);
+  write_options->SetCompactPcoLevel(vortex_option->pco_level);
+  write_options->SetCompactZstdLevel(vortex_option->zstd_level);
+  write_options->SetCompactZstdUseDicts(vortex_option->zstd_use_dicts);
+  write_options->SetCompactZstdValuesPerPage(
+      vortex_option->zstd_values_per_page);
+  write_options->SetRowBlockSize(vortex_option->row_block_size);
+  write_options->SetMaxVariableLengthStatisticsSize(
+      vortex_option->max_variable_length_statistics_size);
+  write_options->SetExcludeDType(vortex_option->exclude_dtype);
+  if (!vortex_option->enable_statistics) {
+    write_options->DisableFileStatistics();
+  } else if (!vortex_option->file_statistics.empty()) {
+    write_options->SetFileStatistics(vortex_option->file_statistics);
+  }
+  for (const auto& kv : vortex_option->column_compressor) {
+    write_options->SetFieldCompressor(kv.first, ToVortexCompressor(kv.second));
+  }
 }
 
 }  // namespace
@@ -567,14 +608,26 @@ Status FileSystem::WriteTableToFile(
   case FileType::VORTEX: {
     // Close the Arrow output_stream first since vortex manages its own I/O
     RETURN_NOT_ARROW_OK(output_stream->Close());
+    vortex::VortexWriteOptions write_options;
+    try {
+      detail::ApplyVortexWriteOptions(*options, &write_options);
+    } catch (const std::exception& e) {
+      return Status::Invalid("Invalid Vortex write options: ", e.what());
+    } catch (...) { return Status::Invalid("Invalid Vortex write options"); }
     // Convert Arrow Table to ArrowArrayStream via Arrow C Data Interface
     auto batch_reader = std::make_shared<arrow::TableBatchReader>(*table);
     struct ArrowArrayStream c_stream;
     RETURN_NOT_ARROW_OK(
         arrow::ExportRecordBatchReader(batch_reader, &c_stream));
     // Write via vortex-cxx
-    vortex::VortexWriteOptions write_options;
-    write_options.WriteArrayStream(c_stream, path);
+    try {
+      write_options.WriteArrayStream(c_stream, path);
+    } catch (const std::exception& e) {
+      return Status::Invalid("Failed to write Vortex file ", path, ": ",
+                             e.what());
+    } catch (...) {
+      return Status::Invalid("Failed to write Vortex file ", path);
+    }
     break;
   }
 #endif
@@ -622,6 +675,129 @@ Result<IdType> FileSystem::GetFileNumOfDir(const std::string& dir_path,
   GAR_RETURN_ON_ARROW_ERROR_AND_ASSIGN(file_infos,
                                        arrow_fs_->GetFileInfo(file_selector));
   return static_cast<IdType>(file_infos.size());
+}
+
+Result<int64_t> FileSystem::GetFileRowCount(const std::string& path,
+                                            FileType file_type) const noexcept {
+#ifdef GRAPHAR_VORTEX
+  if (file_type == FileType::VORTEX) {
+    try {
+      auto vortex_file = vortex::VortexFile::Open(path);
+      return static_cast<int64_t>(vortex_file.RowCount());
+    } catch (const std::exception& e) {
+      return Status::Invalid("Failed to open Vortex file ", path, ": ",
+                             e.what());
+    } catch (...) {
+      return Status::Invalid("Failed to open Vortex file ", path);
+    }
+  }
+#endif
+  if (file_type == FileType::PARQUET) {
+    try {
+      auto reader = parquet::ParquetFileReader::OpenFile(path);
+      if (!reader || !reader->metadata()) {
+        return Status::Invalid("Failed to open Parquet file ", path);
+      }
+      return static_cast<int64_t>(reader->metadata()->num_rows());
+    } catch (const std::exception& e) {
+      return Status::Invalid("Failed to open Parquet file ", path, ": ",
+                             e.what());
+    }
+  }
+  return Status::Invalid("GetFileRowCount is not supported for file type: ",
+                         FileTypeToString(file_type));
+}
+
+Result<std::vector<FileStatistic>> FileSystem::GetFileStatistics(
+    const std::string& path, FileType file_type) const noexcept {
+  std::vector<FileStatistic> statistics;
+#ifdef GRAPHAR_VORTEX
+  if (file_type == FileType::VORTEX) {
+    try {
+      auto vortex_file = vortex::VortexFile::Open(path);
+      auto stats = vortex_file.FileStatistics();
+      statistics.reserve(stats.size());
+      for (const auto& stat : stats) {
+        statistics.push_back(
+            FileStatistic{stat.column, stat.stat, stat.value, stat.exact});
+      }
+      return statistics;
+    } catch (const std::exception& e) {
+      return Status::Invalid("Failed to read Vortex footer ", path, ": ",
+                             e.what());
+    } catch (...) {
+      return Status::Invalid("Failed to read Vortex footer ", path);
+    }
+  }
+#endif
+  return statistics;
+}
+
+Result<std::string> FileSystem::InspectFile(const std::string& path,
+                                            FileType file_type) const noexcept {
+  GAR_RETURN_ON_ARROW_ERROR_AND_ASSIGN(auto file_info,
+                                       arrow_fs_->GetFileInfo(path));
+  if (file_info.type() == arrow::fs::FileType::NotFound) {
+    return Status::Invalid("File not found: ", path);
+  }
+  std::ostringstream out;
+  out << "File: " << path << "\n";
+  out << "Format: " << FileTypeToString(file_type) << "\n";
+  out << "Size: " << file_info.size() << " bytes\n";
+  if (file_type == FileType::PARQUET) {
+    GAR_ASSIGN_OR_RAISE(auto row_count, GetFileRowCount(path, file_type));
+    out << "RowCount: " << row_count << "\n";
+    parquet::arrow::FileReaderBuilder builder;
+    if (builder.OpenFile(path).ok()) {
+      auto build_result = builder.Build();
+      if (build_result.ok()) {
+        auto reader = std::move(build_result).ValueOrDie();
+        std::shared_ptr<arrow::Schema> schema;
+        if (reader->GetSchema(&schema).ok() && schema) {
+          out << "Schema:\n" << schema->ToString() << "\n";
+        }
+      }
+    }
+    return out.str();
+  }
+#ifdef GRAPHAR_VORTEX
+  if (file_type == FileType::VORTEX) {
+    try {
+      auto vortex_file = vortex::VortexFile::Open(path);
+      out << "RowCount: " << vortex_file.RowCount() << "\n";
+      out << "DType: " << vortex_file.DTypeString() << "\n";
+      auto stats = vortex_file.FileStatistics();
+      if (stats.empty()) {
+        out << "Statistics: <none>\n";
+      } else {
+        out << "Statistics:\n";
+        std::string current_column;
+        bool first = true;
+        for (const auto& stat : stats) {
+          if (first || stat.column != current_column) {
+            current_column = stat.column;
+            first = false;
+            out << "  "
+                << (current_column.empty() ? std::string("$") : current_column)
+                << ":\n";
+          }
+          out << "    " << stat.stat << " = " << stat.value;
+          if (!stat.exact) {
+            out << " (inexact)";
+          }
+          out << "\n";
+        }
+      }
+      return out.str();
+    } catch (const std::exception& e) {
+      return Status::Invalid("Failed to inspect Vortex file ", path, ": ",
+                             e.what());
+    } catch (...) {
+      return Status::Invalid("Failed to inspect Vortex file ", path);
+    }
+  }
+#endif
+  return out.str();
 }
 
 FileSystem::~FileSystem() {}

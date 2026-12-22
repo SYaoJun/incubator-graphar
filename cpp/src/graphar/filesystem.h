@@ -52,6 +52,20 @@ class FileFormat;
 namespace graphar {
 
 /**
+ * @brief A single file-level statistic stored in the file footer.
+ */
+struct FileStatistic {
+  /// Column name the statistic belongs to (empty for non-struct files).
+  std::string column;
+  /// Statistic name, e.g. "min", "max", "null_count".
+  std::string stat;
+  /// Formatted statistic value.
+  std::string value;
+  /// Whether the value is exact (false means an upper/lower bound).
+  bool exact = false;
+};
+
+/**
  * This class wraps an arrow::fs::FileSystem and provides methods for
  * reading and writing arrow::Table objects from and to files, as well as
  * performing other file system operations such as copying and counting files.
@@ -145,6 +159,34 @@ class FileSystem {
    */
   Result<IdType> GetFileNumOfDir(const std::string& dir_path,
                                  bool recursive = false) const noexcept;
+
+  /**
+   * @brief Get the number of rows of a chunk file from its footer/metadata
+   * without decoding the data.
+   *
+   * VORTEX reads the footer row count; PARQUET reads the Arrow parquet
+   * metadata row count.
+   */
+  Result<int64_t> GetFileRowCount(const std::string& path,
+                                  FileType file_type) const noexcept;
+
+  /**
+   * @brief Get the file-level statistics stored in the chunk footer.
+   *
+   * Currently VORTEX files store stats (min/max/sum/null_count/...) in the
+   * footer; other formats return an empty vector.
+   */
+  Result<std::vector<FileStatistic>> GetFileStatistics(
+      const std::string& path, FileType file_type) const noexcept;
+
+  /**
+   * @brief Format a human-readable summary of a chunk file.
+   *
+   * Includes file size, row count, schema/dtype and footer statistics,
+   * similar to `vortex-tui inspect`, for debugging and metadata inspection.
+   */
+  Result<std::string> InspectFile(const std::string& path,
+                                  FileType file_type) const noexcept;
 
  private:
   std::shared_ptr<arrow::dataset::FileFormat> GetFileFormat(

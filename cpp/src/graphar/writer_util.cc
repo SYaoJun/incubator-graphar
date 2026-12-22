@@ -93,6 +93,14 @@ int64_t WriterOptions::getParquetMaxRowGroupLength() const {
   return parquet::WriterProperties::Builder().build()->max_row_group_length();
 }
 
+std::shared_ptr<WriterOptions::VortexOption> WriterOptions::getVortexOption()
+    const {
+  if (vortexOption_) {
+    return vortexOption_;
+  }
+  return std::make_shared<VortexOption>();
+}
+
 std::shared_ptr<parquet::ArrowWriterProperties>
 WriterOptions::getArrowWriterProperties() const {
   parquet::ArrowWriterProperties::Builder builder;

@@ -39,17 +39,18 @@ namespace graphar {
 /**
  * @class WriterOptions
  * @brief Provides configuration options for different file format writers (CSV,
- * Parquet, ORC) in GraphAr. A WriterOptions instance can simultaneously contain
- * options for all three formats (CSV, Parquet, ORC). The actual file format
- * used for writing is determined by the FileType specified in the graph_Info.
+ * Parquet, ORC, Vortex) in GraphAr. A WriterOptions instance can simultaneously
+ * contain options for all formats. The actual file format used for writing is
+ * determined by the FileType specified in the graph_Info.
  *
  * The configuration parameters and their default values are aligned with those
  * in Arrow.
  *
- * CSVOptionBuilder, ParquetOptionBuilder, and ORCOptionBuilder are used to
- * construct format-specific options for CSV, Parquet, and ORC, respectively.
- * An existing WriterOptions instance can be passed to a builder’s constructor
- * to incrementally add or combine options across different formats.
+ * CSVOptionBuilder, ParquetOptionBuilder, ORCOptionBuilder and
+ * VortexOptionBuilder are used to construct format-specific options for CSV,
+ * Parquet, ORC and Vortex, respectively. An existing WriterOptions instance can
+ * be passed to a builder’s constructor to incrementally add or combine options
+ * across different formats.
  * Example:
  * CSVOptionBuilder csvBuilder;
  * auto wopt = csvBuilder.build();
@@ -142,6 +143,132 @@ class WriterOptions {
   };
 
  public:
+  /**
+   * @brief Compressor selection for Vortex files.
+   */
+  enum class VortexCompressor : uint8_t {
+    /// Use the built-in Vortex layout strategy (default).
+    default_compressor = 0,
+    /// Use the BtrBlocks cascading compressor explicitly.
+    btrblocks = 1,
+    /// Use the Compact compressor (Pco for numeric columns, Zstd otherwise).
+    compact = 2,
+    /// Store chunks without compression.
+    uncompressed = 3
+  };
+  /**
+   * @class VortexOption
+   * @brief Configuration options for the Vortex Writer.
+   *
+   * Maps to the Rust `VortexWriteOptions` / `WriteStrategyBuilder` API:
+   * compressor selection, row block size, per-column layout overrides and
+   * footer (file-level) statistics. Default values match Vortex defaults.
+   */
+  class VortexOption {
+   public:
+    VortexCompressor compressor = VortexCompressor::default_compressor;
+    /// For btrblocks: exclude integer dictionary encoding.
+    bool exclude_int_dict_encoding = false;
+    /// For compact: Pco compression level; negative keeps Vortex default (8).
+    int32_t pco_level = -1;
+    /// For compact: Zstd compression level.
+    int32_t zstd_level = 3;
+    /// For compact: whether Zstd may use dictionaries.
+    bool zstd_use_dicts = true;
+    /// For compact: number of values per Zstd page.
+    size_t zstd_values_per_page = 8192;
+    /// Row block size used for zone maps and repartitioning.
+    size_t row_block_size = 8192;
+    /// Whether to write file-level statistics to the footer.
+    bool enable_statistics = true;
+    /// Statistics to compute at file level; empty keeps Vortex defaults
+    /// (min, max, sum, null_count, nan_count) when statistics are enabled.
+    std::vector<std::string> file_statistics;
+    /// Maximum size of variable-length values used in file statistics.
+    size_t max_variable_length_statistics_size = 64;
+    /// Omit the DType from the footer (readers must supply it out-of-band).
+    bool exclude_dtype = false;
+    /// Per-column compressor override (key is the top-level column name).
+    std::unordered_map<std::string, VortexCompressor> column_compressor;
+  };
+
+  // Builder for VortexOption
+  class VortexOptionBuilder {
+   public:
+    VortexOptionBuilder() : option_(std::make_shared<VortexOption>()) {}
+    explicit VortexOptionBuilder(std::shared_ptr<WriterOptions> wopt)
+        : writerOptions_(wopt),
+          option_(wopt && wopt->vortexOption_
+                      ? wopt->vortexOption_
+                      : std::make_shared<VortexOption>()) {}
+    VortexOptionBuilder& compressor(VortexCompressor comp) {
+      option_->compressor = comp;
+      return *this;
+    }
+    VortexOptionBuilder& exclude_int_dict_encoding(bool exclude) {
+      option_->exclude_int_dict_encoding = exclude;
+      return *this;
+    }
+    VortexOptionBuilder& pco_level(int32_t level) {
+      option_->pco_level = level;
+      return *this;
+    }
+    VortexOptionBuilder& zstd_level(int32_t level) {
+      option_->zstd_level = level;
+      return *this;
+    }
+    VortexOptionBuilder& zstd_use_dicts(bool use_dicts) {
+      option_->zstd_use_dicts = use_dicts;
+      return *this;
+    }
+    VortexOptionBuilder& zstd_values_per_page(size_t values_per_page) {
+      option_->zstd_values_per_page = values_per_page;
+      return *this;
+    }
+    VortexOptionBuilder& row_block_size(size_t size) {
+      option_->row_block_size = size;
+      return *this;
+    }
+    VortexOptionBuilder& enable_statistics(bool enable) {
+      option_->enable_statistics = enable;
+      return *this;
+    }
+    VortexOptionBuilder& file_statistics(
+        const std::vector<std::string>& stats) {
+      option_->file_statistics = stats;
+      return *this;
+    }
+    VortexOptionBuilder& max_variable_length_statistics_size(size_t size) {
+      option_->max_variable_length_statistics_size = size;
+      return *this;
+    }
+    VortexOptionBuilder& exclude_dtype(bool exclude) {
+      option_->exclude_dtype = exclude;
+      return *this;
+    }
+    VortexOptionBuilder& column_compressor(const std::string& column,
+                                           VortexCompressor comp) {
+      option_->column_compressor[column] = comp;
+      return *this;
+    }
+    VortexOptionBuilder& column_compressor(
+        const std::unordered_map<std::string, VortexCompressor>& comps) {
+      option_->column_compressor = comps;
+      return *this;
+    }
+    std::shared_ptr<WriterOptions> build() {
+      if (!writerOptions_) {
+        writerOptions_ = std::make_shared<WriterOptions>();
+      }
+      writerOptions_->setVortexOption(option_);
+      return writerOptions_;
+    }
+
+   private:
+    std::shared_ptr<WriterOptions> writerOptions_;
+    std::shared_ptr<VortexOption> option_;
+  };
+
   // Builder for CSVOption
   class CSVOptionBuilder {
    public:
@@ -425,11 +552,15 @@ class WriterOptions {
   void setOrcOption(std::shared_ptr<ORCOption> orc_option) {
     orcOption_ = orc_option;
   }
+  void setVortexOption(std::shared_ptr<VortexOption> vortex_option) {
+    vortexOption_ = vortex_option;
+  }
   arrow::csv::WriteOptions getCsvOption() const;
   std::shared_ptr<parquet::WriterProperties> getParquetWriterProperties() const;
   std::shared_ptr<parquet::ArrowWriterProperties> getArrowWriterProperties()
       const;
   int64_t getParquetMaxRowGroupLength() const;
+  std::shared_ptr<VortexOption> getVortexOption() const;
 #ifdef ARROW_ORC
   arrow::adapters::orc::WriteOptions getOrcOption() const;
 #endif
@@ -438,6 +569,7 @@ class WriterOptions {
   std::shared_ptr<CSVOption> csvOption_;
   std::shared_ptr<ParquetOption> parquetOption_;
   std::shared_ptr<ORCOption> orcOption_;
+  std::shared_ptr<VortexOption> vortexOption_;
 };
 
 /**

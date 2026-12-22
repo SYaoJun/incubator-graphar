@@ -19,9 +19,14 @@
 
 #ifdef GRAPHAR_VORTEX
 
+#include <algorithm>
+#include <cstdint>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "arrow/api.h"
@@ -37,6 +42,9 @@
 #include "graphar/reader_util.h"
 #include "graphar/types.h"
 #include "graphar/writer_util.h"
+#include "vortex/expr.hpp"
+#include "vortex/file.hpp"
+#include "vortex/scalar.hpp"
 
 namespace graphar {
 
@@ -239,6 +247,201 @@ TEST_CASE("VortexFileFormat") {
     }
   }
 
+  SECTION("WriterOptions") {
+    auto find_stat = [](const std::vector<FileStatistic>& stats,
+                        const std::string& column,
+                        const std::string& name) -> const FileStatistic* {
+      for (const auto& stat : stats) {
+        if (stat.column == column && stat.stat == name) {
+          return &stat;
+        }
+      }
+      return nullptr;
+    };
+    auto check_round_trip = [&](const std::string& path,
+                                const std::shared_ptr<WriterOptions>& options) {
+      auto status =
+          fs->WriteTableToFile(table, FileType::VORTEX, path, options);
+      REQUIRE(status.ok());
+      auto count = fs->GetFileRowCount(path, FileType::VORTEX);
+      REQUIRE(!count.has_error());
+      REQUIRE(count.value() == 5);
+      auto read = fs->ReadFileToTable(path, FileType::VORTEX);
+      REQUIRE(!read.has_error());
+      REQUIRE(read.value()->num_rows() == 5);
+      for (int i = 0; i < table->num_columns(); ++i) {
+        REQUIRE(read.value()->column(i)->ToString() ==
+                table->column(i)->ToString());
+      }
+    };
+
+    // Every compressor mode produces a readable file with footer stats.
+    std::vector<std::pair<std::string, WriterOptions::VortexCompressor>>
+        compressors = {
+            {"default", WriterOptions::VortexCompressor::default_compressor},
+            {"btrblocks", WriterOptions::VortexCompressor::btrblocks},
+            {"btrblocks_nodict", WriterOptions::VortexCompressor::btrblocks},
+            {"compact", WriterOptions::VortexCompressor::compact},
+            {"uncompressed", WriterOptions::VortexCompressor::uncompressed},
+        };
+    for (const auto& entry : compressors) {
+      INFO("compressor case: " << entry.first);
+      auto builder =
+          WriterOptions::VortexOptionBuilder().compressor(entry.second);
+      if (entry.first == "btrblocks_nodict") {
+        builder.exclude_int_dict_encoding(true);
+      } else if (entry.first == "compact") {
+        builder.pco_level(4)
+            .zstd_level(1)
+            .zstd_use_dicts(false)
+            .zstd_values_per_page(4096);
+      }
+      auto options = builder.row_block_size(1024).build();
+      const std::string path = vortex_path + "." + entry.first;
+      check_round_trip(path, options);
+
+      auto stats = fs->GetFileStatistics(path, FileType::VORTEX);
+      REQUIRE(!stats.has_error());
+      const auto* min_id = find_stat(stats.value(), "id", "min");
+      REQUIRE(min_id != nullptr);
+      REQUIRE(min_id->value == "1");
+      REQUIRE(min_id->exact);
+      const auto* max_id = find_stat(stats.value(), "id", "max");
+      REQUIRE(max_id != nullptr);
+      REQUIRE(max_id->value == "5");
+      const auto* null_id = find_stat(stats.value(), "id", "null_count");
+      REQUIRE(null_id != nullptr);
+      REQUIRE(null_id->value == "0");
+      const auto* min_name = find_stat(stats.value(), "name", "min");
+      REQUIRE(min_name != nullptr);
+      REQUIRE(min_name->value == "Alice");
+      const auto* max_name = find_stat(stats.value(), "name", "max");
+      REQUIRE(max_name != nullptr);
+      REQUIRE(max_name->value == "Eve");
+
+      auto inspect = fs->InspectFile(path, FileType::VORTEX);
+      REQUIRE(!inspect.has_error());
+      const std::string& text = inspect.value();
+      REQUIRE(text.find("RowCount: 5") != std::string::npos);
+      REQUIRE(text.find("DType:") != std::string::npos);
+      REQUIRE(text.find("id:") != std::string::npos);
+      REQUIRE(text.find("min = 1") != std::string::npos);
+      REQUIRE(text.find("max = 5") != std::string::npos);
+    }
+
+    // Per-column compressor override, row block size and max variable length
+    // statistics size.
+    {
+      auto options =
+          WriterOptions::VortexOptionBuilder()
+              .compressor(WriterOptions::VortexCompressor::default_compressor)
+              .column_compressor("id",
+                                 WriterOptions::VortexCompressor::uncompressed)
+              .column_compressor("name",
+                                 WriterOptions::VortexCompressor::compact)
+              .row_block_size(2048)
+              .max_variable_length_statistics_size(128)
+              .build();
+      REQUIRE(options->getVortexOption()->column_compressor.size() == 2);
+      check_round_trip(vortex_path + ".column_options", options);
+    }
+
+    // Custom statistics selection: only requested stats appear in the footer.
+    {
+      auto options = WriterOptions::VortexOptionBuilder()
+                         .file_statistics({"min", "max"})
+                         .build();
+      const std::string path = vortex_path + ".custom_stats";
+      check_round_trip(path, options);
+      auto stats = fs->GetFileStatistics(path, FileType::VORTEX);
+      REQUIRE(!stats.has_error());
+      REQUIRE(find_stat(stats.value(), "id", "min") != nullptr);
+      REQUIRE(find_stat(stats.value(), "id", "max") != nullptr);
+      REQUIRE(find_stat(stats.value(), "id", "null_count") == nullptr);
+    }
+
+    // Disable statistics entirely.
+    {
+      auto options =
+          WriterOptions::VortexOptionBuilder().enable_statistics(false).build();
+      const std::string path = vortex_path + ".no_stats";
+      check_round_trip(path, options);
+      auto stats = fs->GetFileStatistics(path, FileType::VORTEX);
+      REQUIRE(!stats.has_error());
+      REQUIRE(stats.value().empty());
+      auto inspect = fs->InspectFile(path, FileType::VORTEX);
+      REQUIRE(!inspect.has_error());
+      REQUIRE(inspect.value().find("Statistics: <none>") != std::string::npos);
+    }
+
+    // Invalid option values are reported as errors instead of aborting.
+    {
+      auto zero_block =
+          WriterOptions::VortexOptionBuilder().row_block_size(0).build();
+      auto status = fs->WriteTableToFile(
+          table, FileType::VORTEX, vortex_path + ".bad_block", zero_block);
+      REQUIRE(!status.ok());
+
+      auto unknown_stat = WriterOptions::VortexOptionBuilder()
+                              .file_statistics({"bogus"})
+                              .build();
+      status = fs->WriteTableToFile(table, FileType::VORTEX,
+                                    vortex_path + ".bad_stat", unknown_stat);
+      REQUIRE(!status.ok());
+
+      auto unknown_column =
+          WriterOptions::VortexOptionBuilder()
+              .column_compressor("missing",
+                                 WriterOptions::VortexCompressor::uncompressed)
+              .build();
+      status = fs->WriteTableToFile(
+          table, FileType::VORTEX, vortex_path + ".bad_column", unknown_column);
+      REQUIRE(!status.ok());
+    }
+
+    // exclude_dtype omits the DType from the footer; the file can be written
+    // but cannot be reopened by GraphAr without an out-of-band dtype.
+    {
+      auto options =
+          WriterOptions::VortexOptionBuilder().exclude_dtype(true).build();
+      const std::string path = vortex_path + ".no_dtype";
+      auto status =
+          fs->WriteTableToFile(table, FileType::VORTEX, path, options);
+      REQUIRE(status.ok());
+      auto read = fs->ReadFileToTable(path, FileType::VORTEX);
+      REQUIRE(read.has_error());
+    }
+
+    // Parquet row count and inspect interop.
+    {
+      const std::string parquet_path = vortex_path + ".parquet";
+      auto status = fs->WriteTableToFile(table, FileType::PARQUET, parquet_path,
+                                         std::make_shared<WriterOptions>());
+      REQUIRE(status.ok());
+      auto count = fs->GetFileRowCount(parquet_path, FileType::PARQUET);
+      REQUIRE(!count.has_error());
+      REQUIRE(count.value() == 5);
+      auto inspect = fs->InspectFile(parquet_path, FileType::PARQUET);
+      REQUIRE(!inspect.has_error());
+      REQUIRE(inspect.value().find("RowCount: 5") != std::string::npos);
+      REQUIRE(inspect.value().find("Schema:") != std::string::npos);
+      REQUIRE(inspect.value().find("id: int64") != std::string::npos);
+      // Non-vortex formats have no footer statistics.
+      auto stats = fs->GetFileStatistics(parquet_path, FileType::PARQUET);
+      REQUIRE(!stats.has_error());
+      REQUIRE(stats.value().empty());
+    }
+
+    // Missing files and unsupported formats return errors.
+    {
+      const std::string missing = "/tmp/graphar_test_vortex/missing.vortex";
+      REQUIRE(fs->GetFileRowCount(missing, FileType::VORTEX).has_error());
+      REQUIRE(fs->GetFileStatistics(missing, FileType::VORTEX).has_error());
+      REQUIRE(fs->InspectFile(missing, FileType::VORTEX).has_error());
+      REQUIRE(fs->GetFileRowCount(vortex_path, FileType::CSV).has_error());
+    }
+  }
+
   // Cleanup
   REQUIRE(arrow_fs->DeleteDir("/tmp/graphar_test_vortex").ok());
 }
@@ -370,6 +573,176 @@ TEST_CASE_METHOD(GlobalFixture, "VortexLdbcSample") {
                   parquet_table->column(i)->ToString());
         }
       }
+    }
+  }
+
+  SECTION("ChunkMetadata") {
+    auto arrow_fs = std::make_shared<arrow::fs::LocalFileSystem>();
+    auto fs = std::make_shared<FileSystem>(arrow_fs);
+    auto read_count = [&](const std::string& path) -> int64_t {
+      auto maybe = fs->ReadFileToValue<IdType>(path);
+      REQUIRE(!maybe.has_error());
+      return static_cast<int64_t>(maybe.value());
+    };
+    auto find_stat_value =
+        [](const std::vector<FileStatistic>& stats, const std::string& column,
+           const std::string& name, std::string* value) -> bool {
+      for (const auto& stat : stats) {
+        if (stat.column == column && stat.stat == name) {
+          *value = stat.value;
+          return true;
+        }
+      }
+      return false;
+    };
+    auto check_int64_stats = [&](const std::string& path) {
+      auto maybe_table = fs->ReadFileToTable(path, FileType::VORTEX);
+      REQUIRE(!maybe_table.has_error());
+      auto table = maybe_table.value();
+      auto maybe_stats = fs->GetFileStatistics(path, FileType::VORTEX);
+      REQUIRE(!maybe_stats.has_error());
+      const auto& stats = maybe_stats.value();
+      for (int c = 0; c < table->num_columns(); ++c) {
+        const auto& field = table->schema()->field(c);
+        REQUIRE(field->type()->id() == arrow::Type::INT64);
+        auto array = std::static_pointer_cast<arrow::Int64Array>(
+            table->column(c)->chunk(0));
+        int64_t min_v = std::numeric_limits<int64_t>::max();
+        int64_t max_v = std::numeric_limits<int64_t>::min();
+        int64_t nulls = 0;
+        for (int64_t r = 0; r < array->length(); ++r) {
+          if (array->IsNull(r)) {
+            ++nulls;
+          } else {
+            min_v = std::min(min_v, array->Value(r));
+            max_v = std::max(max_v, array->Value(r));
+          }
+        }
+        std::string value;
+        REQUIRE(find_stat_value(stats, field->name(), "min", &value));
+        REQUIRE(value == std::to_string(min_v));
+        REQUIRE(find_stat_value(stats, field->name(), "max", &value));
+        REQUIRE(value == std::to_string(max_v));
+        REQUIRE(find_stat_value(stats, field->name(), "null_count", &value));
+        REQUIRE(value == std::to_string(nulls));
+      }
+    };
+
+    // Vertex chunk row counts from the footer sum up to vertex_count.
+    const int64_t vertex_count =
+        read_count(vortex_root + "/vertex/person/vertex_count");
+    REQUIRE(vertex_count == 903);
+    int64_t vertex_rows = 0;
+    for (int i = 0; i < 10; ++i) {
+      const std::string rel = "vertex/person/id/chunk" + std::to_string(i);
+      const std::string path = vortex_root + "/" + rel;
+      auto count = fs->GetFileRowCount(path, FileType::VORTEX);
+      REQUIRE(!count.has_error());
+      auto table = fs->ReadFileToTable(path, FileType::VORTEX);
+      REQUIRE(!table.has_error());
+      REQUIRE(count.value() == table.value()->num_rows());
+      auto pq_count =
+          fs->GetFileRowCount(parquet_root + "/" + rel, FileType::PARQUET);
+      REQUIRE(!pq_count.has_error());
+      REQUIRE(count.value() == pq_count.value());
+      auto pq_table =
+          fs->ReadFileToTable(parquet_root + "/" + rel, FileType::PARQUET);
+      REQUIRE(!pq_table.has_error());
+      REQUIRE(count.value() == pq_table.value()->num_rows());
+      vertex_rows += count.value();
+      check_int64_stats(path);
+    }
+    REQUIRE(vertex_rows == vertex_count);
+
+    // Edge adj-list chunk row counts sum up to the GraphAr edge_count files.
+    const std::string ordered_root =
+        vortex_root + "/edge/person_knows_person/ordered_by_source";
+    for (int i = 0; i < 10; ++i) {
+      const int64_t expected =
+          read_count(ordered_root + "/edge_count" + std::to_string(i));
+      int64_t part_rows = 0;
+      for (int j = 0;; ++j) {
+        const std::string rel =
+            "edge/person_knows_person/ordered_by_source/adj_list/part" +
+            std::to_string(i) + "/chunk" + std::to_string(j);
+        const std::string path = vortex_root + "/" + rel;
+        auto count = fs->GetFileRowCount(path, FileType::VORTEX);
+        if (count.has_error()) {
+          REQUIRE(j > 0);
+          break;
+        }
+        auto table = fs->ReadFileToTable(path, FileType::VORTEX);
+        REQUIRE(!table.has_error());
+        REQUIRE(count.value() == table.value()->num_rows());
+        auto pq_count =
+            fs->GetFileRowCount(parquet_root + "/" + rel, FileType::PARQUET);
+        REQUIRE(!pq_count.has_error());
+        REQUIRE(pq_count.value() == count.value());
+        part_rows += count.value();
+      }
+      REQUIRE(part_rows == expected);
+    }
+
+    // Footer statistics also align with Arrow data on an edge adj-list chunk.
+    check_int64_stats(vortex_root +
+                      "/edge/person_knows_person/ordered_by_source/adj_list/"
+                      "part0/chunk0");
+
+    // String column footer stats are present with default settings.
+    {
+      const std::string path =
+          vortex_root + "/vertex/person/firstName_lastName_gender/chunk0";
+      auto maybe_stats = fs->GetFileStatistics(path, FileType::VORTEX);
+      REQUIRE(!maybe_stats.has_error());
+      std::string value;
+      REQUIRE(find_stat_value(maybe_stats.value(), "firstName", "min", &value));
+      REQUIRE(!value.empty());
+      REQUIRE(find_stat_value(maybe_stats.value(), "firstName", "max", &value));
+      REQUIRE(!value.empty());
+      REQUIRE(find_stat_value(maybe_stats.value(), "firstName", "null_count",
+                              &value));
+      REQUIRE(value == "0");
+    }
+
+    // InspectFile summarizes a chunk like `vortex-tui inspect`.
+    {
+      const std::string path = vortex_root + "/vertex/person/id/chunk0";
+      auto inspect = fs->InspectFile(path, FileType::VORTEX);
+      REQUIRE(!inspect.has_error());
+      const std::string& text = inspect.value();
+      REQUIRE(text.find("RowCount: 100") != std::string::npos);
+      REQUIRE(text.find("DType:") != std::string::npos);
+      REQUIRE(text.find("_graphArVertexIndex:") != std::string::npos);
+      REQUIRE(text.find("id:") != std::string::npos);
+      REQUIRE(text.find("min = ") != std::string::npos);
+      REQUIRE(text.find("max = ") != std::string::npos);
+    }
+
+    // Footer statistics drive file-level pruning of non-overlapping filters.
+    {
+      const std::string path = vortex_root + "/vertex/person/id/chunk0";
+      auto vfile = vortex::VortexFile::Open(path);
+      REQUIRE(vfile.RowCount() == 100);
+      auto maybe_stats = fs->GetFileStatistics(path, FileType::VORTEX);
+      REQUIRE(!maybe_stats.has_error());
+      std::string min_id, max_id;
+      REQUIRE(find_stat_value(maybe_stats.value(), "id", "min", &min_id));
+      REQUIRE(find_stat_value(maybe_stats.value(), "id", "max", &max_id));
+      const int64_t min_v = std::stoll(min_id);
+      const int64_t max_v = std::stoll(max_id);
+      using vortex::expr::column;
+      using vortex::expr::gt;
+      using vortex::expr::literal;
+      using vortex::expr::lt;
+      auto beyond_max =
+          gt(column("id"), literal(vortex::scalar::int64(max_v + 1)));
+      REQUIRE(vfile.CanPrune(beyond_max));
+      auto below_min =
+          lt(column("id"), literal(vortex::scalar::int64(min_v - 1)));
+      REQUIRE(vfile.CanPrune(below_min));
+      auto overlapping =
+          gt(column("id"), literal(vortex::scalar::int64(min_v)));
+      REQUIRE_FALSE(vfile.CanPrune(overlapping));
     }
   }
 }
