@@ -179,9 +179,11 @@ Result<std::vector<IdType>> VerticesCollection::filter(
 
   for (const auto& filter_label : filter_labels) {
     auto it = std::find(labels_.begin(), labels_.end(), filter_label);
-    if (it != labels_.end()) {
-      tested_label_ids.push_back(std::distance(labels_.begin(), it));
+    if (it == labels_.end()) {
+      return Status::KeyError("query label ", filter_label,
+                              " does not exist in the vertex.");
     }
+    tested_label_ids.push_back(std::distance(labels_.begin(), it));
   }
   if (tested_label_ids.empty())
     return Status::KeyError(
