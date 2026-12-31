@@ -29,10 +29,11 @@ namespace graphar {
 /// Read a parquet file by ParquetReader & get valid indices
 /// The first column_num labels are concerned.
 int read_parquet_file_and_get_valid_indices(
-    const char* parquet_filename, const int row_num, const int tot_label_num,
-    const int tested_label_num, std::vector<int> tested_label_ids,
-    const std::function<bool(bool*, int)>& IsValid, int chunk_idx,
-    int chunk_size, std::vector<int>* indices, uint64_t* bitmap,
+    const char* parquet_filename, const int64_t row_num,
+    const int tot_label_num, const int tested_label_num,
+    std::vector<int> tested_label_ids,
+    const std::function<bool(bool*, int)>& IsValid, const int64_t chunk_idx,
+    const int64_t chunk_size, std::vector<int64_t>* indices, uint64_t* bitmap,
     const QUERY_TYPE query_type) {
   // Create a ParquetReader instance
   std::unique_ptr<parquet::ParquetFileReader> parquet_reader =
@@ -87,7 +88,7 @@ int read_parquet_file_and_get_valid_indices(
   }
   std::unique_ptr<bool[]> state(new bool[tot_label_num]);
   int count = 0;
-  int offset = chunk_idx * chunk_size;
+  int64_t offset = chunk_idx * chunk_size;
   for (int i = 0; i < row_num; i++) {
     for (int j = 0; j < tested_label_num; j++) {
       state[j] = value[j][i];

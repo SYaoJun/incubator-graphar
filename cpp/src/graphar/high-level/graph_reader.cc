@@ -170,9 +170,9 @@ static inline bool IsValid(bool* state, int column_number) {
 Result<std::vector<IdType>> VerticesCollection::filter(
     const std::vector<std::string>& filter_labels,
     std::vector<IdType>* new_valid_chunk) {
-  std::vector<int> indices;
-  const int TOT_ROWS_NUM = vertex_num_;
-  const int CHUNK_SIZE = vertex_info_->GetChunkSize();
+  std::vector<int64_t> indices;
+  const int64_t TOT_ROWS_NUM = vertex_num_;
+  const int64_t CHUNK_SIZE = vertex_info_->GetChunkSize();
   const int TOT_LABEL_NUM = labels_.size();
   const int TESTED_LABEL_NUM = filter_labels.size();
   std::vector<int> tested_label_ids;
@@ -190,10 +190,10 @@ Result<std::vector<IdType>> VerticesCollection::filter(
 
   uint64_t* bitmap = new uint64_t[TOT_ROWS_NUM / 64 + 1];
   memset(bitmap, 0, sizeof(uint64_t) * (TOT_ROWS_NUM / 64 + 1));
-  int row_num;
+  int64_t row_num;
 
   if (is_filtered_) {
-    for (int chunk_idx : valid_chunk_) {
+    for (int64_t chunk_idx : valid_chunk_) {
       row_num = std::min(CHUNK_SIZE, TOT_ROWS_NUM - chunk_idx * CHUNK_SIZE);
       std::string new_filename =
           prefix_ + vertex_info_->GetPrefix() + "labels/chunk";
@@ -205,9 +205,10 @@ Result<std::vector<IdType>> VerticesCollection::filter(
         new_valid_chunk->emplace_back(static_cast<IdType>(chunk_idx));
     }
   } else {
-    for (int chunk_idx = 0; chunk_idx * CHUNK_SIZE < TOT_ROWS_NUM;
-         ++chunk_idx) {
-      row_num = std::min(CHUNK_SIZE, TOT_ROWS_NUM - chunk_idx * CHUNK_SIZE);
+    const int64_t num_chunks = (TOT_ROWS_NUM + CHUNK_SIZE - 1) / CHUNK_SIZE;
+    for (int64_t chunk_idx = 0; chunk_idx < num_chunks; ++chunk_idx) {
+      const int64_t row_begin = chunk_idx * CHUNK_SIZE;
+      row_num = std::min(CHUNK_SIZE, TOT_ROWS_NUM - row_begin);
       std::string new_filename =
           prefix_ + vertex_info_->GetPrefix() + "labels/chunk";
       int count = read_parquet_file_and_get_valid_indices(
@@ -218,11 +219,7 @@ Result<std::vector<IdType>> VerticesCollection::filter(
         valid_chunk_.emplace_back(static_cast<IdType>(chunk_idx));
     }
   }
-  // std::cout << "Total valid count: " << total_count << std::endl;
-  std::vector<int64_t> indices64(indices.size());
-  for (size_t i = 0; i < indices.size(); ++i) {
-    indices64[i] = static_cast<int64_t>(indices[i]);
-  }
+  std::vector<int64_t> indices64(indices.begin(), indices.end());
 
   delete[] bitmap;
 
@@ -231,17 +228,9 @@ Result<std::vector<IdType>> VerticesCollection::filter(
 
 Result<std::vector<IdType>> VerticesCollection::filter_by_acero(
     const std::vector<std::string>& filter_labels) const {
-  std::vector<int> indices;
-  const int TOT_ROWS_NUM = vertex_num_;
-  const int CHUNK_SIZE = vertex_info_->GetChunkSize();
+  const int64_t TOT_ROWS_NUM = vertex_num_;
+  const int64_t CHUNK_SIZE = vertex_info_->GetChunkSize();
 
-  std::vector<int> tested_label_ids;
-  for (const auto& filter_label : filter_labels) {
-    auto it = std::find(labels_.begin(), labels_.end(), filter_label);
-    if (it != labels_.end()) {
-      tested_label_ids.push_back(std::distance(labels_.begin(), it));
-    }
-  }
   std::vector<std::shared_ptr<Expression>> filters;
   std::shared_ptr<Expression> combined_filter = nullptr;
 
@@ -252,7 +241,7 @@ Result<std::vector<IdType>> VerticesCollection::filter_by_acero(
 
   for (const auto& filter : filters) {
     if (!combined_filter) {
-      combined_filter = graphar::_And(filter, filter);
+      combined_filter = filter;
     } else {
       combined_filter = graphar::_And(combined_filter, filter);
     }
@@ -262,15 +251,25 @@ Result<std::vector<IdType>> VerticesCollection::filter_by_acero(
       vertex_info_, labels_, prefix_, {});
   auto filter_reader = maybe_filter_reader.value();
   filter_reader->Filter(combined_filter);
+  std::vector<int64_t> indices64;
   for (int chunk_idx = 0; chunk_idx * CHUNK_SIZE < TOT_ROWS_NUM; ++chunk_idx) {
     auto filter_result = filter_reader->GetLabelChunk();
     auto filter_table = filter_result.value();
     filter_reader->next_chunk();
-  }
-  // std::cout << "Total valid count: " << total_count << std::endl;
-  std::vector<int64_t> indices64(indices.size());
-  for (size_t i = 0; i < indices.size(); ++i) {
-    indices64[i] = static_cast<int64_t>(indices[i]);
+    if (filter_table->num_rows() != 0) {
+      int kVertexIndexCol =
+          filter_table->schema()->GetFieldIndex(GeneralParams::kVertexIndexCol);
+      GAR_ASSIGN_OR_RAISE(
+          auto column_array,
+          util::CombineChunkedArray(filter_table->column(kVertexIndexCol)));
+      auto int64_array =
+          std::static_pointer_cast<arrow::Int64Array>(column_array);
+      for (int64_t i = 0; i < int64_array->length(); ++i) {
+        if (!int64_array->IsNull(i)) {
+          indices64.push_back(int64_array->Value(i));
+        }
+      }
+    }
   }
 
   return indices64;
@@ -280,9 +279,8 @@ Result<std::vector<IdType>> VerticesCollection::filter(
     const std::string& property_name,
     std::shared_ptr<Expression> filter_expression,
     std::vector<IdType>* new_valid_chunk) {
-  std::vector<int> indices;
-  const int TOT_ROWS_NUM = vertex_num_;
-  const int CHUNK_SIZE = vertex_info_->GetChunkSize();
+  const int64_t TOT_ROWS_NUM = vertex_num_;
+  const int64_t CHUNK_SIZE = vertex_info_->GetChunkSize();
   auto property_group = vertex_info_->GetPropertyGroup(property_name);
   auto maybe_filter_reader = graphar::VertexPropertyArrowChunkReader::Make(
       vertex_info_, property_group, prefix_, {});
@@ -290,7 +288,7 @@ Result<std::vector<IdType>> VerticesCollection::filter(
   filter_reader->Filter(filter_expression);
   std::vector<int64_t> indices64;
   if (is_filtered_) {
-    for (int chunk_idx : valid_chunk_) {
+    for (int64_t chunk_idx : valid_chunk_) {
       // how to iterate valid_chunk_?
       GAR_RETURN_NOT_OK(filter_reader->seek(chunk_idx * CHUNK_SIZE));
       auto filter_result =
@@ -315,8 +313,8 @@ Result<std::vector<IdType>> VerticesCollection::filter(
       }
     }
   } else {
-    for (int chunk_idx = 0; chunk_idx * CHUNK_SIZE < TOT_ROWS_NUM;
-         ++chunk_idx) {
+    const int64_t num_chunks = (TOT_ROWS_NUM + CHUNK_SIZE - 1) / CHUNK_SIZE;
+    for (int64_t chunk_idx = 0; chunk_idx < num_chunks; ++chunk_idx) {
       auto filter_result =
           filter_reader->GetChunk(graphar::GetChunkVersion::V1);
       auto filter_table = filter_result.value();
